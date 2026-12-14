@@ -1,0 +1,368 @@
+// Package server exposes AIRtex over HTTP: a small REST API for the task
+// lifecycle plus a server-sent-events stream of the audit trail, and optional
+// static hosting of the built web UI. The API mirrors the CLI's views
+// (tasks, overview, activities) so the Vite React frontend and the CLI read
+// the same durable store.
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/BaaRai/airtex/internal/db"
+	"github.com/BaaRai/airtex/internal/loop"
+)
+
+// Server wires the engine to HTTP.
+type Server struct {
+	d     *db.DB
+	eng   *loop.Engine
+	web   string // optional directory of built frontend assets ("" = API only)
+	mux   *http.ServeMux
+	start time.Time
+}
+
+// New builds the server. web may be "" (API only).
+func New(d *db.DB, eng *loop.Engine, web string) *Server {
+	s := &Server{d: d, eng: eng, web: web, start: time.Now()}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("GET /api/tasks", s.handleTasks)
+	mux.HandleFunc("POST /api/tasks", s.handleCreateTask)
+	mux.HandleFunc("GET /api/tasks/{id}", s.handleTaskDetail)
+	mux.HandleFunc("GET /api/tasks/{id}/activities", s.handleActivities)
+	mux.HandleFunc("GET /api/tasks/{id}/events", s.handleEvents)
+	mux.HandleFunc("POST /api/tasks/{id}/pause", s.wrapPause(true))
+	mux.HandleFunc("POST /api/tasks/{id}/resume", s.wrapPause(false))
+	if web != "" {
+		mux.HandleFunc("/", s.handleStatic)
+	}
+	s.mux = mux
+	return s
+}
+
+// Handler returns the root http.Handler.
+func (s *Server) Handler() http.Handler { return s.mux }
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]any{"ok": true, "uptime_s": int(time.Since(s.start).Seconds())})
+}
+
+// ---- tasks -----------------------------------------------------------------
+
+type taskDTO struct {
+	ID          int64  `json:"id"`
+	Description string `json:"description"`
+	Goal        string `json:"goal"`
+	Repo        string `json:"repo"`
+	Status      string `json:"status"`
+	Paused      bool   `json:"paused"`
+	CreatedAt   int64  `json:"created_at"`
+	SettledAt   int64  `json:"settled_at"`
+	OpenWork    int    `json:"open_work"`
+	RunningWork int    `json:"running_work"`
+	DoneWork    int    `json:"done_work"`
+	GoalsOpen   int    `json:"goals_open"`
+	GoalsMet    int    `json:"goals_met"`
+}
+
+func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.d.ListTasks(r.Context())
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	out := make([]taskDTO, 0, len(rows))
+	for _, t := range rows {
+		dto := taskDTO{
+			ID: t.ID, Description: t.Description, Goal: t.Goal, Repo: t.Repo,
+			Status: t.Status, Paused: t.Paused, CreatedAt: t.CreatedAt, SettledAt: t.SettledAt,
+		}
+		if ov, err := s.d.Overview(r.Context(), t.ID); err == nil {
+			dto.OpenWork = ov.FrontierOpen
+			dto.RunningWork = ov.WorkCounts["running"]
+			dto.DoneWork = ov.WorkCounts["done"]
+		}
+		dto.GoalsOpen, dto.GoalsMet, _ = mustCountGoals(r, s.d, t.ID)
+		out = append(out, dto)
+	}
+	writeJSON(w, 200, out)
+}
+
+func mustCountGoals(r *http.Request, d *db.DB, id int64) (open, met, abandoned int) {
+	open, met, abandoned, err := d.CountGoals(r.Context(), id)
+	if err != nil {
+		return 0, 0, 0
+	}
+	return open, met, abandoned
+}
+
+type createRequest struct {
+	Goal      string `json:"goal"`
+	Repo      string `json:"repo"`
+	Decompose bool   `json:"decompose"`
+}
+
+func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
+	var req createRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		fail(w, fmt.Errorf("bad body: %w", err))
+		return
+	}
+	if strings.TrimSpace(req.Goal) == "" {
+		fail(w, errors.New("goal is required"))
+		return
+	}
+	repo := req.Repo
+	if repo == "" {
+		repo = "."
+	}
+	abs, err := loop.EnsureRepoDir(repo)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	ctx := r.Context()
+	var task *loop.Task
+	if req.Decompose {
+		task, err = s.eng.CreateTaskDecomposed(ctx, req.Goal, req.Goal, abs)
+	} else {
+		task, err = s.eng.CreateTask(ctx, req.Goal, req.Goal, abs)
+	}
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, 201, map[string]any{"id": task.ID()})
+}
+
+// ---- task detail -----------------------------------------------------------
+
+type detailDTO struct {
+	Task      taskDTO        `json:"task"`
+	Goals     []*db.Node     `json:"goals"`
+	OpenWork  []*db.Node     `json:"open_work"`
+	Running   []*db.Node     `json:"running_work"`
+	Done      []*db.Node     `json:"done_work"`
+	Blocked   []*db.Node     `json:"blocked_work"`
+	Exhaust   []*db.Node     `json:"exhausted_work"`
+	Facts     []*db.Node     `json:"facts"`
+	Artifacts []*db.Node     `json:"artifacts"`
+	Evidence  []*db.Evidence `json:"evidence"`
+}
+
+func (s *Server) handleTaskDetail(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	ctx := r.Context()
+	row, err := s.d.GetTask(ctx, id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	ov, err := s.d.Overview(ctx, id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	d := detailDTO{
+		Task: taskDTO{
+			ID: row.ID, Description: row.Description, Goal: row.Goal, Repo: row.Repo,
+			Status: row.Status, Paused: row.Paused, CreatedAt: row.CreatedAt, SettledAt: row.SettledAt,
+			OpenWork: ov.FrontierOpen, RunningWork: ov.WorkCounts["running"], DoneWork: ov.WorkCounts["done"],
+		},
+		Goals: ov.Goals, OpenWork: ov.OpenWork, Running: ov.RunningWork,
+		Facts: ov.RecentFacts, Artifacts: ov.Artifacts,
+	}
+	d.Task.GoalsOpen, d.Task.GoalsMet, _ = mustCountGoals(r, s.d, id)
+	for _, state := range []string{"done", "blocked", "exhausted"} {
+		nodes, _ := s.d.ListNodes(ctx, id, []string{db.KindWork}, state, 50)
+		switch state {
+		case "done":
+			d.Done = nodes
+		case "blocked":
+			d.Blocked = nodes
+		case "exhausted":
+			d.Exhaust = nodes
+		}
+	}
+	d.Evidence, _ = s.d.ListEvidence(ctx, id, 0, 100)
+	// Never marshal null slices: the UI iterates these directly.
+	d.Goals = nzList(d.Goals)
+	d.OpenWork = nzList(d.OpenWork)
+	d.Running = nzList(d.Running)
+	d.Done = nzList(d.Done)
+	d.Blocked = nzList(d.Blocked)
+	d.Exhaust = nzList(d.Exhaust)
+	d.Facts = nzList(d.Facts)
+	d.Artifacts = nzList(d.Artifacts)
+	d.Evidence = nzList(d.Evidence)
+	writeJSON(w, 200, d)
+}
+
+// ---- activities + SSE ------------------------------------------------------
+
+func (s *Server) handleActivities(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	acts, err := s.d.ActivitiesAfter(r.Context(), id, after, limit)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, 200, nzList(acts))
+}
+
+// handleEvents streams the audit trail as server-sent events: the frontend
+// subscribes once and receives every tool call, result, and settlement as it
+// happens. The DB poll is the durability boundary — a reconnecting client
+// resumes with ?after=lastID.
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	id, err := pathID(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	last, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+	tick := time.NewTicker(500 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-tick.C:
+			acts, err := s.d.ActivitiesAfter(r.Context(), id, last, 200)
+			if err != nil {
+				log.Printf("[airtex-server] events poll: %v", err)
+				continue
+			}
+			for _, a := range acts {
+				b, err := json.Marshal(a)
+				if err != nil {
+					continue
+				}
+				fmt.Fprintf(w, "data: %s\n\n", b)
+				last = a.ID
+			}
+			if len(acts) > 0 {
+				flusher.Flush()
+			}
+		}
+	}
+}
+
+// ---- pause / resume ---------------------------------------------------------
+
+func (s *Server) wrapPause(pause bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, err := pathID(r)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		if pause {
+			err = s.eng.Pause(r.Context(), id)
+		} else {
+			err = s.eng.Resume(r.Context(), id)
+		}
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+	}
+}
+
+// ---- static -----------------------------------------------------------------
+
+func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
+	// URL paths are slash semantics (path pkg): filepath.Clean("//") would
+	// return the Windows UNC root "\\" and break the "/" -> index.html map.
+	p := path.Clean("/" + r.URL.Path)
+	if p == "/" {
+		p = "/index.html"
+	}
+	full := filepath.Join(s.web, filepath.FromSlash(p))
+	// Path-traversal guard: the resolved file must stay under the web root.
+	if !strings.HasPrefix(full, filepath.Clean(s.web)+string(os.PathSeparator)) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if st, err := os.Stat(full); err != nil || st.IsDir() {
+		// SPA fallback: unknown paths serve the app shell.
+		http.ServeFile(w, r, filepath.Join(s.web, "index.html"))
+		return
+	}
+	http.ServeFile(w, r, full)
+}
+
+// ---- helpers ----------------------------------------------------------------
+
+func pathID(r *http.Request) (int64, error) {
+	return strconv.ParseInt(r.PathValue("id"), 10, 64)
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	// The store is the source of truth and every view polls it: heuristic
+	// browser caching of these GETs would show stale task state.
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+
+func fail(w http.ResponseWriter, err error) {
+	code := http.StatusInternalServerError
+	if errors.Is(err, db.ErrNotFound) {
+		code = http.StatusNotFound
+	}
+	writeJSON(w, code, map[string]any{"error": err.Error()})
+}
+
+// Run starts the HTTP server (blocking).
+func Run(addr string, h http.Handler) error {
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	log.Printf("[airtex-server] listening on %s", addr)
+	return srv.ListenAndServe()
+}
+
+// nzList guarantees a non-nil slice so JSON marshals [] instead of null.
+func nzList[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}

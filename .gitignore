@@ -1,0 +1,13 @@
+# build output
+airtex.exe
+
+# local state (SQLite stores, logs)
+*.db
+*.db-shm
+*.db-wal
+serve.log
+
+# web build artifacts
+web/node_modules/
+web/dist/
+web/tsconfig.tsbuildinfo

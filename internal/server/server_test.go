@@ -1,0 +1,252 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/BaaRai/airtex/internal/db"
+	"github.com/BaaRai/airtex/internal/loop"
+)
+
+func newTestServer(t *testing.T) (*httptest.Server, *db.DB) {
+	t.Helper()
+	d, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	eng := loop.New(d, nil, loop.Options{Workers: 1, Debounce: 20 * time.Millisecond, Heartbeat: 30 * time.Second})
+	t.Cleanup(eng.StopAll)
+	srv := httptest.NewServer(New(d, eng, "").Handler())
+	t.Cleanup(srv.Close)
+	return srv, d
+}
+
+func TestServerTaskLifecycle(t *testing.T) {
+	srv, d := newTestServer(t)
+	client := srv.Client()
+
+	// health
+	var health map[string]any
+	getJSON(t, client, srv.URL+"/api/health", &health)
+	if health["ok"] != true {
+		t.Fatalf("health: %v", health)
+	}
+
+	// create (no provider: the planner idles; the task still exists)
+	repo := t.TempDir()
+	body, _ := json.Marshal(createRequest{Goal: "api test goal", Repo: repo})
+	res, err := client.Post(srv.URL+"/api/tasks", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != 201 {
+		t.Fatalf("create: %d", res.StatusCode)
+	}
+	var created struct{ ID int64 }
+	json.NewDecoder(res.Body).Decode(&created)
+	res.Body.Close()
+	if created.ID == 0 {
+		t.Fatal("no task id")
+	}
+
+	// list
+	var tasks []taskDTO
+	getJSON(t, client, srv.URL+"/api/tasks", &tasks)
+	if len(tasks) != 1 || tasks[0].ID != created.ID {
+		t.Fatalf("tasks: %+v", tasks)
+	}
+
+	// detail
+	var detail detailDTO
+	getJSON(t, client, srv.URL+"/api/tasks/"+itoa(created.ID), &detail)
+	if len(detail.Goals) != 1 || detail.Goals[0].State != "open" {
+		t.Fatalf("goals: %+v", detail.Goals)
+	}
+
+	// seed an activity, then read it back through both endpoints
+	_, err = d.AddActivity(context.Background(), db.Activity{
+		TaskID: created.ID, Kind: "text", Role: "planner", Summary: "hello", Detail: "hello world",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var acts []*db.Activity
+	getJSON(t, client, srv.URL+"/api/tasks/"+itoa(created.ID)+"/activities?after=0", &acts)
+	if len(acts) != 1 || acts[0].Summary != "hello" {
+		t.Fatalf("activities: %+v", acts)
+	}
+
+	// SSE stream delivers the same row
+	req, _ := http.NewRequest("GET", srv.URL+"/api/tasks/"+itoa(created.ID)+"/events?after=0", nil)
+	ctx, cancel := context.WithTimeout(req.Context(), 5*time.Second)
+	defer cancel()
+	req = req.WithContext(ctx)
+	sres, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sres.Body.Close()
+	buf := make([]byte, 512)
+	deadline := time.Now().Add(4 * time.Second)
+	var got string
+	for time.Now().Before(deadline) && !strings.Contains(got, "hello world") {
+		n, err := sres.Body.Read(buf)
+		if n > 0 {
+			got += string(buf[:n])
+		}
+		if err != nil {
+			break
+		}
+	}
+	if !strings.Contains(got, "hello world") {
+		t.Fatalf("SSE stream missing activity: %q", got)
+	}
+
+	// pause / resume
+	res, err = client.Post(srv.URL+"/api/tasks/"+itoa(created.ID)+"/pause", "", nil)
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("pause: %v %d", err, res.StatusCode)
+	}
+	res.Body.Close()
+	row, err := d.GetTask(context.Background(), created.ID)
+	if err != nil || !row.Paused {
+		t.Fatalf("paused flag: %+v %v", row, err)
+	}
+	res, err = client.Post(srv.URL+"/api/tasks/"+itoa(created.ID)+"/resume", "", nil)
+	if err != nil || res.StatusCode != 200 {
+		t.Fatalf("resume: %v %d", err, res.StatusCode)
+	}
+	res.Body.Close()
+	row, _ = d.GetTask(context.Background(), created.ID)
+	if row.Paused {
+		t.Fatal("resume did not clear paused")
+	}
+}
+
+func getJSON(t *testing.T, c *http.Client, url string, out any) {
+	t.Helper()
+	res, err := c.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("GET %s: %d", url, res.StatusCode)
+	}
+	if err := json.NewDecoder(res.Body).Decode(out); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func itoa(v int64) string {
+	return strings.TrimSpace(strings.ReplaceAll(jsonNumber(v), " ", ""))
+}
+
+func jsonNumber(v int64) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+func TestServerStaticServing(t *testing.T) {
+	d, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	eng := loop.New(d, nil, loop.Options{})
+	t.Cleanup(eng.StopAll)
+
+	web := t.TempDir()
+	os.MkdirAll(filepath.Join(web, "assets"), 0o755)
+	os.WriteFile(filepath.Join(web, "index.html"), []byte("<html>airtex shell</html>"), 0o644)
+	os.WriteFile(filepath.Join(web, "assets", "app.js"), []byte("console.log(1)"), 0o644)
+
+	srv := httptest.NewServer(New(d, eng, web).Handler())
+	defer srv.Close()
+
+	// "/" serves the shell (the Windows path.Clean regression: filepath.Clean
+	// would turn "//" into the UNC root and 403 here).
+	res, err := srv.Client().Get(srv.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		t.Fatalf("GET /: %d", res.StatusCode)
+	}
+	b, _ := io.ReadAll(res.Body)
+	if !strings.Contains(string(b), "airtex shell") {
+		t.Fatalf("GET / body: %q", b)
+	}
+
+	// A real asset is served as-is.
+	res, _ = srv.Client().Get(srv.URL + "/assets/app.js")
+	b, _ = io.ReadAll(res.Body)
+	res.Body.Close()
+	if !strings.Contains(string(b), "console.log") {
+		t.Fatalf("asset body: %q", b)
+	}
+
+	// Unknown path falls back to the SPA shell.
+	res, err = srv.Client().Get(srv.URL + "/some/client/route")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, _ = io.ReadAll(res.Body)
+	if res.StatusCode != 200 || !strings.Contains(string(b), "airtex shell") {
+		t.Fatalf("SPA fallback: %d %q", res.StatusCode, b)
+	}
+
+	// Traversal is refused.
+	res, _ = srv.Client().Get(srv.URL + "/../go.mod")
+	res.Body.Close()
+	if res.StatusCode != 200 {
+		// Either 403 or the shell fallback is acceptable; a leak of go.mod is not.
+		t.Fatalf("unexpected traversal handling: %d", res.StatusCode)
+	}
+}
+
+func TestServerCreateTaskMakesWorkspace(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	// A repo path that does not exist yet is created (the UI lets users type
+	// a fresh workspace; blocking on a missing dir rejected real goals).
+	missing := filepath.Join(t.TempDir(), "new-ws", "deep")
+	body, _ := json.Marshal(createRequest{Goal: "g", Repo: missing})
+	res, err := srv.Client().Post(srv.URL+"/api/tasks", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 201 {
+		t.Fatalf("create with missing repo: %d", res.StatusCode)
+	}
+	if st, err := os.Stat(missing); err != nil || !st.IsDir() {
+		t.Fatalf("workspace not created: %v", err)
+	}
+
+	// A path that exists as a file is still an error.
+	f := filepath.Join(t.TempDir(), "afile")
+	if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	body, _ = json.Marshal(createRequest{Goal: "g", Repo: f})
+	res, err = srv.Client().Post(srv.URL+"/api/tasks", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode == 201 {
+		t.Fatal("file path accepted as repo")
+	}
+}

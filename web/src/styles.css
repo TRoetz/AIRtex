@@ -506,6 +506,9 @@ button:disabled {
 }
 /* attachments (upload button, drag-drop, chips, thumbnails) */
 .attach-row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+.upload-btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border: 1px dashed var(--border); border-radius: 6px; background: var(--bg-soft2); color: var(--fg); font: inherit; white-space: nowrap; cursor: pointer; transition: border-color 120ms ease, color 120ms ease, background 120ms ease; }
+.upload-btn:hover { border-color: var(--accent); color: var(--accent); }
+.upload-btn svg { flex: none; }
 .attach-hint { color: #8b93a7; font-size: 12px; }
 .attach-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
 .chip {

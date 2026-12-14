@@ -159,11 +159,12 @@ func (e *Engine) planningRound(ctx context.Context, t *Task, src, budgetNote str
 	}
 
 	round, err := (&roles.Planner{
-		DB:        e.d,
-		TaskID:    t.id,
-		Provider:  e.provider,
-		MaxTurns:  e.opts.PlannerMaxTurns,
-		Workspace: row.Repo,
+		DB:          e.d,
+		TaskID:      t.id,
+		Provider:    e.provider,
+		MaxTurns:    e.opts.PlannerMaxTurns,
+		Workspace:   row.Repo,
+		Attachments: e.attachments(ctx, t.id),
 	}).Plan(ctx, roles.Situation{
 		Goal:       row.Goal,
 		Triggers:   renderTriggers(triggers),

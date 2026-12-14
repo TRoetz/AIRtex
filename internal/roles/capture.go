@@ -31,6 +31,19 @@ func captureRunSession(
 	taskID, nodeID int64,
 	record ActivityRecorder,
 ) (string, harness.TerminalReason, error) {
+	return captureRunSessionMsg(ctx, s, llm.UserText(input), role, taskID, nodeID, record)
+}
+
+// captureRunSessionMsg is captureRunSession for a pre-built user message —
+// multimodal callers (task attachments as image blocks) use this.
+func captureRunSessionMsg(
+	ctx context.Context,
+	s *agentcore.Session,
+	input llm.Message,
+	role string,
+	taskID, nodeID int64,
+	record ActivityRecorder,
+) (string, harness.TerminalReason, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
@@ -56,7 +69,7 @@ func captureRunSession(
 	var reason harness.TerminalReason
 	var finalText string
 
-	for ev, err := range s.Prompt(ctx, input) {
+	for ev, err := range s.PromptMsg(ctx, input) {
 		if err != nil {
 			flushText()
 			return finalText, reason, err

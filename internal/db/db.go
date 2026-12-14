@@ -1,10 +1,6 @@
 // Package db is AIRtex's durable store: the task state machine, the
 // goal/work/fact/artifact graph, the claim-lease work frontier, the activity
 // audit trail, evidence bindings, and planner recovery state.
-//
-// Design rule ported from ARTEX (docs/AGENT-LOOP.md §2.3): the agentic loop
-// is a database cycle, not a call stack. Every component reads its world from
-// here and writes results back here; process restarts lose nothing.
 package db
 
 import (
@@ -12,6 +8,8 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"time"
 
@@ -26,8 +24,14 @@ var memSeq int64
 
 // DB wraps the SQLite handle. A single file is the whole system state.
 type DB struct {
-	db *sql.DB
+	db  *sql.DB
+	dir string
 }
+
+// Dir is the directory holding the store file; uploaded attachments live
+// beside it under attachments/. For ":memory:" stores a per-process temp
+// directory is used.
+func (d *DB) Dir() string { return d.dir }
 
 // IsTerminal reports whether a task status ends the run (ARTEX
 // db.IsTerminal learning: done|failed|timeout).
@@ -62,7 +66,12 @@ func Open(path string) (*DB, error) {
 		sqlDB.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
-	return &DB{db: sqlDB}, nil
+	dir, err := storeDir(path)
+	if err != nil {
+		sqlDB.Close()
+		return nil, err
+	}
+	return &DB{db: sqlDB, dir: dir}, nil
 }
 
 // Close releases the store.
@@ -70,6 +79,14 @@ func (d *DB) Close() error { return d.db.Close() }
 
 // Handle exposes the raw handle for tests and ad-hoc queries.
 func (d *DB) Handle() *sql.DB { return d.db }
+
+// storeDir resolves the attachment directory for a store path.
+func storeDir(path string) (string, error) {
+	if path == ":memory:" {
+		return os.MkdirTemp("", "airtex-att")
+	}
+	return filepath.Dir(path), nil
+}
 
 func nowMs() int64 { return time.Now().UnixMilli() }
 

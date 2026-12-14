@@ -107,3 +107,20 @@ CREATE TABLE IF NOT EXISTS planner_progress (
     next_check_at INTEGER NOT NULL DEFAULT 0,
     updated_at    INTEGER NOT NULL DEFAULT (strftime('%s','now')*1000)
 );
+
+-- User-supplied files attached to a task (screenshots, PDFs, logs). Images
+-- are sent to the model as image blocks; pdf/text kinds carry extracted
+-- text for injection into session prompts. path is relative to the store
+-- directory's attachments/ folder.
+CREATE TABLE IF NOT EXISTS attachments (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id    INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    name       TEXT    NOT NULL,
+    mime       TEXT    NOT NULL DEFAULT '',
+    kind       TEXT    NOT NULL CHECK (kind IN ('image','pdf','text','other')),
+    path       TEXT    NOT NULL,
+    extracted  TEXT    NOT NULL DEFAULT '',
+    size       INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')*1000)
+);
+CREATE INDEX IF NOT EXISTS idx_attachments_task ON attachments(task_id);

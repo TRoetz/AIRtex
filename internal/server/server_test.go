@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -249,4 +253,94 @@ func TestServerCreateTaskMakesWorkspace(t *testing.T) {
 	if res.StatusCode == 201 {
 		t.Fatal("file path accepted as repo")
 	}
+}
+
+func TestServerCreateTaskWithAttachments(t *testing.T) {
+	srv, d := newTestServer(t)
+	client := srv.Client()
+
+	// A real 1x1 PNG plus a text log.
+	var pngBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	img.Set(0, 0, color.RGBA{220, 30, 30, 255})
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	mw.WriteField("goal", "fix the red thing")
+	mw.WriteField("repo", t.TempDir())
+	mw.WriteField("decompose", "false")
+	fw, err := mw.CreateFormFile("files", "shot.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fw.Write(pngBuf.Bytes())
+	fw2, _ := mw.CreateFormFile("files", "trace.log")
+	fw2.Write([]byte("panic: boom\n"))
+	mw.Close()
+
+	req, _ := http.NewRequest("POST", srv.URL+"/api/tasks", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	res, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 201 {
+		t.Fatalf("create with attachments: %d", res.StatusCode)
+	}
+	var created struct{ ID int64 }
+	json.NewDecoder(res.Body).Decode(&created)
+
+	var detail detailDTO
+	getJSON(t, client, srv.URL+"/api/tasks/"+jsonNumber(created.ID), &detail)
+	if len(detail.Attachments) != 2 {
+		t.Fatalf("attachments = %d, want 2", len(detail.Attachments))
+	}
+	byName := map[string]db.Attachment{}
+	for _, a := range detail.Attachments {
+		byName[a.Name] = a
+	}
+	if byName["shot.png"].Kind != "image" {
+		t.Fatalf("shot.png kind = %q", byName["shot.png"].Kind)
+	}
+	row, rerr := d.GetAttachment(context.Background(), byName["trace.log"].ID)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if byName["trace.log"].Kind != "text" || !strings.Contains(row.Extracted, "boom") {
+		t.Fatalf("trace.log = %+v", byName["trace.log"])
+	}
+
+	// The image bytes are servable for the UI thumbnail.
+	res2, err := client.Get(srv.URL + "/api/attachments/" + jsonNumber(byName["shot.png"].ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res2.Body.Close()
+	got, _ := io.ReadAll(res2.Body)
+	if !bytes.HasPrefix(got, []byte("\x89PNG")) {
+		t.Fatalf("attachment bytes not a PNG: %q", got[:min(len(got), 8)])
+	}
+
+	// Unsupported kinds are rejected with a clear error.
+	var bad bytes.Buffer
+	mb := multipart.NewWriter(&bad)
+	mb.WriteField("goal", "x")
+	bf, _ := mb.CreateFormFile("files", "payload.exe")
+	bf.Write([]byte("MZ"))
+	mb.Close()
+	req3, _ := http.NewRequest("POST", srv.URL+"/api/tasks", &bad)
+	req3.Header.Set("Content-Type", mb.FormDataContentType())
+	res3, err := client.Do(req3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res3.Body.Close()
+	if res3.StatusCode == 201 {
+		t.Fatal("exe attachment accepted")
+	}
+	_ = d
 }

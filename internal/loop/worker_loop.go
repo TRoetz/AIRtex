@@ -114,6 +114,7 @@ func (e *Engine) runWork(ctx context.Context, t *Task, name string, row *db.Task
 		Workspace:   row.Repo,
 		MaxTurns:    maxTurns,
 		MaxDuration: e.opts.WorkMaxDuration,
+		Attachments: e.attachments(ctx, t.id),
 	}).Execute(workCtx)
 
 	// Terminal routing (ARTEX §5.6): claim lost -> roll back silently;

@@ -38,11 +38,12 @@ type PlannerRound struct {
 
 // Planner runs one planning round as a Norma agent session.
 type Planner struct {
-	DB        *db.DB
-	TaskID    int64
-	Provider  llm.Provider
-	MaxTurns  int
-	Workspace string
+	DB          *db.DB
+	TaskID      int64
+	Provider    llm.Provider
+	MaxTurns    int
+	Workspace   string
+	Attachments []AttachmentCtx // task attachments (images + extracted text)
 }
 
 // Plan runs one round. The round-acceptance contract (the round must dispatch,
@@ -52,6 +53,9 @@ func (p *Planner) Plan(ctx context.Context, sit Situation) (*PlannerRound, error
 	round := &PlannerRound{}
 
 	sys := []string{plannerSystemPrompt, renderSituation(sit)}
+	if len(p.Attachments) > 0 {
+		sys = append(sys, RenderAttachmentContext(p.Attachments), attachmentNote)
+	}
 	opts := agentcore.Options{
 		Provider:       p.Provider,
 		SystemPrompt:   sys,
@@ -63,7 +67,8 @@ func (p *Planner) Plan(ctx context.Context, sit Situation) (*PlannerRound, error
 	sess := agentcore.NewSession(opts)
 	defer sess.Close()
 
-	text, _, err := captureRunSession(ctx, sess, "Plan the next round.", "planner", p.TaskID, 0,
+	text, _, err := captureRunSessionMsg(ctx, sess, FirstUserMessage("Plan the next round.", p.Attachments),
+		"planner", p.TaskID, 0,
 		func(a db.Activity) (int64, error) { return p.DB.AddActivity(ctx, a) })
 	round.Text = text
 	if err != nil {

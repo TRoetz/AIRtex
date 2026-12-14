@@ -44,6 +44,16 @@ export interface Evidence {
   created_at: number;
 }
 
+export interface Attachment {
+  id: number;
+  task_id: number;
+  name: string;
+  mime: string;
+  kind: "image" | "pdf" | "text" | "other";
+  size: number;
+  created_at: number;
+}
+
 export interface Activity {
   id: number;
   task_id: number;
@@ -69,6 +79,7 @@ export interface TaskDetail {
   facts: Node[];
   artifacts: Node[];
   evidence: Evidence[];
+  attachments: Attachment[];
 }
 
 async function getJSON<T>(url: string): Promise<T> {
@@ -89,7 +100,7 @@ function withEmptyLists<T extends object>(d: T, keys: (keyof T)[]): T {
 
 const DETAIL_LIST_KEYS = [
   "goals", "open_work", "running_work", "done_work", "blocked_work",
-  "exhausted_work", "facts", "artifacts", "evidence",
+  "exhausted_work", "facts", "artifacts", "evidence", "attachments",
 ] as const satisfies readonly (keyof TaskDetail)[];
 
 export const api = {
@@ -104,6 +115,14 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     }).then(async (res) => {
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(err.error ?? res.statusText);
+      }
+      return res.json() as Promise<{ id: number }>;
+    }),
+  createTaskWithFiles: (fd: FormData) =>
+    fetch("/api/tasks", { method: "POST", body: fd }).then(async (res) => {
       if (!res.ok) {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(err.error ?? res.statusText);

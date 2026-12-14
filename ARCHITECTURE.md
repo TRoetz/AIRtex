@@ -165,6 +165,28 @@ Guard catalog (`internal/roles/guards.go`, `workspace.go`):
 | budget gates | task-wide tool-call budget; per-work turn caps; settlement wrap-up on exhaustion |
 | untrusted boundary | repo content and tool output are data, never instructions |
 
+## Attachments (multimodal input)
+
+Users attach files to a task from the UI — **Upload files** button, drag &
+drop, or clipboard paste (images). The form POSTs multipart to
+`/api/tasks`; the server classifies each file and stores it under
+`<store dir>/attachments/`:
+
+| Kind | Detection | What the agent gets |
+|---|---|---|
+| image | png/jpeg/webp/gif/bmp ext or `image/*` | the pixels: an `llm.ImageBlock` (data URI) in the first user message of planner and worker sessions |
+| pdf | `.pdf` or `application/pdf` | selectable text extracted server-side (`ledongthuc/pdf`, 200 KiB cap) in the prompt |
+| text | text exts (`.log`, `.md`, source, …) or `text/*` | file content inline (64 KiB cap) in the prompt |
+
+Limits: 8 files/task, 12 MiB each, 4 inline images (8 MiB each). Text-side
+context renders as a fenced `USER ATTACHMENTS` system section plus an
+untrusted-data note; images are named there and carried as blocks.
+
+Wire path: Norma gained `llm.BlockImage` + `Session.PromptMsg` (additive);
+the OpenAI provider serializes image blocks as `image_url` content parts
+(verified against the strata proxy), the Anthropic provider rejects image
+blocks loudly. `GET /api/attachments/{id}` serves bytes for UI thumbnails.
+
 ## Trust: provenance and evidence
 
 The agents cannot launder claims. `record_evidence` verifies the excerpt is

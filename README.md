@@ -55,6 +55,10 @@ and planner backoff state is durable.
    evidence (a test/build run with exit 0 bound to recorded output) or a
    recorded-provenance fact. When the last goal is proven and the frontier is
    drained, the task settles `done`.
+6. **Attachments** — screenshots, PDFs, and logs ride along with a task
+   (Upload files button, drag & drop, or paste): images go to the model as
+   real image blocks, PDF/text extracts are injected into the session
+   prompts, and thumbnails show in the task detail.
 
 ## Anti-runaway and safety
 

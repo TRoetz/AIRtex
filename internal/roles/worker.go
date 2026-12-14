@@ -35,8 +35,9 @@ type Worker struct {
 	Token       string // claim token (fencing: settles only while valid)
 	Provider    llm.Provider
 	Workspace   string
-	MaxTurns    int           // 0 = unlimited; clamped by the engine's budget
-	MaxDuration time.Duration // 0 = unlimited
+	MaxTurns    int             // 0 = unlimited; clamped by the engine's budget
+	MaxDuration time.Duration   // 0 = unlimited
+	Attachments []AttachmentCtx // task attachments (images + extracted text)
 }
 
 // Execute runs the work item to a terminal reason.
@@ -49,6 +50,9 @@ func (w *Worker) Execute(ctx context.Context) (*WorkerResult, error) {
 	tools = append(tools, w.tools()...)
 
 	sys := []string{workerSystemPrompt, renderWorkMandate(w.Work, w.Workspace)}
+	if len(w.Attachments) > 0 {
+		sys = append(sys, RenderAttachmentContext(w.Attachments), attachmentNote)
+	}
 	opts := agentcore.Options{
 		Provider:     w.Provider,
 		SystemPrompt: sys,
@@ -77,7 +81,8 @@ func (w *Worker) Execute(ctx context.Context) (*WorkerResult, error) {
 	defer sess.Close()
 
 	start := time.Now()
-	text, reason, err := captureRunSession(ctx, sess, "Execute the work item in the system-prompt mandate.",
+	text, reason, err := captureRunSessionMsg(ctx, sess,
+		FirstUserMessage("Execute the work item in the system-prompt mandate.", w.Attachments),
 		"worker", w.TaskID, w.Work.ID,
 		func(a db.Activity) (int64, error) { return w.DB.AddActivity(ctx, a) })
 

@@ -7,13 +7,18 @@ package loop
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/Autumn-27/norma/llm"
 
 	"github.com/BaaRai/airtex/internal/db"
+	"github.com/BaaRai/airtex/internal/roles"
 )
 
 // Options tunes the engine.
@@ -61,6 +66,7 @@ type Engine struct {
 
 	tasks      sync.Map // int64 -> *Task
 	runCancels sync.Map // int64 -> context.CancelFunc (per-task loop group)
+	attCache   sync.Map // int64 -> []roles.AttachmentCtx (uploads happen at creation)
 	wg         sync.WaitGroup
 
 	// OnActivity, when set, receives every audit row (CLI progress output).
@@ -221,4 +227,50 @@ func (e *Engine) CreateTaskDecomposed(ctx context.Context, description, goal, re
 		return nil, err
 	}
 	return t, nil
+}
+
+// maxInlineImage caps a single image's byte size for in-message injection;
+// larger images still attach (the agent sees the name) but ride only as
+// extracted-free references.
+const maxInlineImage = 8 << 20
+
+var imageMIMEs = map[string]string{
+	".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+	".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp",
+}
+
+// attachments loads a task's attachments as role context: images become
+// data URIs for image blocks, pdf/text kinds keep their extracted text.
+// Cached per task — uploads only happen at task creation.
+func (e *Engine) attachments(ctx context.Context, taskID int64) []roles.AttachmentCtx {
+	if v, ok := e.attCache.Load(taskID); ok {
+		atts, _ := v.([]roles.AttachmentCtx)
+		return atts
+	}
+	rows, err := e.d.ListAttachments(ctx, taskID)
+	if err != nil || len(rows) == 0 {
+		return nil
+	}
+	out := make([]roles.AttachmentCtx, 0, len(rows))
+	for _, a := range rows {
+		ac := roles.AttachmentCtx{Name: a.Name, Kind: a.Kind, MIME: a.MIME, Text: a.Extracted}
+		if a.Kind == "image" {
+			if data, err := os.ReadFile(filepath.Join(e.d.Dir(), filepath.FromSlash(a.Path))); err == nil && len(data) <= maxInlineImage {
+				ac.ImageURI = "data:" + imageMIMEOf(a.Name, a.MIME) + ";base64," + base64.StdEncoding.EncodeToString(data)
+			}
+		}
+		out = append(out, ac)
+	}
+	e.attCache.Store(taskID, out)
+	return out
+}
+
+func imageMIMEOf(name, mime string) string {
+	if mime != "" && strings.HasPrefix(mime, "image/") {
+		return mime
+	}
+	if m, ok := imageMIMEs[strings.ToLower(filepath.Ext(name))]; ok {
+		return m
+	}
+	return "image/png"
 }

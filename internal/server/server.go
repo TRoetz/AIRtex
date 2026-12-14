@@ -6,10 +6,15 @@
 package server
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path"
@@ -17,6 +22,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ledongthuc/pdf"
 
 	"github.com/BaaRai/airtex/internal/db"
 	"github.com/BaaRai/airtex/internal/loop"
@@ -43,6 +50,7 @@ func New(d *db.DB, eng *loop.Engine, web string) *Server {
 	mux.HandleFunc("GET /api/tasks/{id}/events", s.handleEvents)
 	mux.HandleFunc("POST /api/tasks/{id}/pause", s.wrapPause(true))
 	mux.HandleFunc("POST /api/tasks/{id}/resume", s.wrapPause(false))
+	mux.HandleFunc("GET /api/attachments/{id}", s.handleAttachmentBytes)
 	if web != "" {
 		mux.HandleFunc("/", s.handleStatic)
 	}
@@ -114,7 +122,19 @@ type createRequest struct {
 
 func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	var req createRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	var files []*multipart.FileHeader
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+		if err := r.ParseMultipartForm(maxAttachTotal); err != nil {
+			fail(w, fmt.Errorf("bad multipart body: %w", err))
+			return
+		}
+		req = createRequest{
+			Goal:      r.FormValue("goal"),
+			Repo:      r.FormValue("repo"),
+			Decompose: r.FormValue("decompose") == "true" || r.FormValue("decompose") == "on",
+		}
+		files = r.MultipartForm.File["files"]
+	} else if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		fail(w, fmt.Errorf("bad body: %w", err))
 		return
 	}
@@ -142,22 +162,192 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	if len(files) > maxAttachments {
+		fail(w, fmt.Errorf("too many attachments: max %d per task", maxAttachments))
+		return
+	}
+	for _, fh := range files {
+		if err := s.storeAttachment(ctx, task.ID(), fh); err != nil {
+			fail(w, err)
+			return
+		}
+	}
 	writeJSON(w, 201, map[string]any{"id": task.ID()})
+}
+
+// Attachment limits: per-file, per-task, and extracted-text caps. Images are
+// bounded by the model's image budget downstream; text keeps prompts sane.
+const (
+	maxAttachments = 8
+	maxAttachFile  = 12 << 20  // 12 MiB per file
+	maxAttachTotal = 64 << 20  // multipart body cap
+	maxTextExtract = 64 << 10  // inline text per file
+	maxPDFExtract  = 200 << 10 // extracted PDF text per file
+)
+
+var textExtensions = map[string]bool{
+	".txt": true, ".md": true, ".log": true, ".json": true, ".csv": true,
+	".yaml": true, ".yml": true, ".toml": true, ".go": true, ".py": true,
+	".js": true, ".ts": true, ".tsx": true, ".jsx": true, ".rs": true,
+	".java": true, ".c": true, ".h": true, ".cpp": true, ".sh": true, ".sql": true,
+}
+
+var imageExtensions = map[string]bool{
+	".png": true, ".jpg": true, ".jpeg": true, ".webp": true, ".gif": true, ".bmp": true,
+}
+
+// classifyAttachment maps a file to the kind the pipeline can feed to models.
+func classifyAttachment(name, contentType string) (string, error) {
+	ext := strings.ToLower(filepath.Ext(name))
+	ct := strings.ToLower(contentType)
+	switch {
+	case imageExtensions[ext] || strings.HasPrefix(ct, "image/"):
+		return "image", nil
+	case ext == ".pdf" || ct == "application/pdf":
+		return "pdf", nil
+	case textExtensions[ext] || strings.HasPrefix(ct, "text/"):
+		return "text", nil
+	}
+	return "", fmt.Errorf("unsupported attachment %q: accepted kinds are images (png/jpeg/webp/gif/bmp), PDF, and text files (logs, traces, source, markdown)", name)
+}
+
+// storeAttachment writes one uploaded file beside the store and records its
+// row: images keep bytes only; pdf/text kinds also carry extracted text for
+// prompt injection.
+func (s *Server) storeAttachment(ctx context.Context, taskID int64, fh *multipart.FileHeader) error {
+	kind, err := classifyAttachment(fh.Filename, fh.Header.Get("Content-Type"))
+	if err != nil {
+		return err
+	}
+	src, err := fh.Open()
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	data, err := io.ReadAll(io.LimitReader(src, maxAttachFile+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > maxAttachFile {
+		return fmt.Errorf("attachment %q exceeds %d MiB", fh.Filename, maxAttachFile>>20)
+	}
+
+	ext := strings.ToLower(filepath.Ext(fh.Filename))
+	if ext == "" {
+		switch kind {
+		case "image":
+			ext = ".png"
+		case "pdf":
+			ext = ".pdf"
+		default:
+			ext = ".txt"
+		}
+	}
+	id, err := randHex(8)
+	if err != nil {
+		return err
+	}
+	rel := filepath.Join("attachments", id+ext)
+	full := filepath.Join(s.d.Dir(), rel)
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(full, data, 0o644); err != nil {
+		return err
+	}
+
+	extracted := ""
+	switch kind {
+	case "pdf":
+		if text, err := extractPDFText(full); err == nil {
+			extracted = text
+		}
+		// Unreadable PDFs still attach; the agent sees the name only.
+	case "text":
+		if len(data) > maxTextExtract {
+			data = data[:maxTextExtract]
+			extracted = string(data) + "\n…[truncated]"
+		} else {
+			extracted = string(data)
+		}
+	}
+	_, err = s.d.AddAttachment(ctx, db.Attachment{
+		TaskID: taskID, Name: fh.Filename, MIME: fh.Header.Get("Content-Type"),
+		Kind: kind, Path: rel, Extracted: capText(extracted, maxPDFExtract), Size: int64(len(data)),
+	})
+	return err
+}
+
+// extractPDFText pulls selectable text from a PDF (scanned PDFs yield none;
+// the attachment still carries the file for the agent).
+func extractPDFText(path string) (string, error) {
+	f, r, err := pdf.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	rd, err := r.GetPlainText()
+	if err != nil {
+		return "", err
+	}
+	data, err := io.ReadAll(io.LimitReader(rd, maxPDFExtract+1))
+	if err != nil {
+		return "", err
+	}
+	if len(data) > maxPDFExtract {
+		return string(data[:maxPDFExtract]) + "\n…[truncated]", nil
+	}
+	return string(data), nil
+}
+
+func capText(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "\n…[truncated]"
+}
+
+func randHex(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// handleAttachmentBytes serves an uploaded file (image thumbnails, PDFs).
+func (s *Server) handleAttachmentBytes(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		fail(w, db.ErrNotFound)
+		return
+	}
+	a, err := s.d.GetAttachment(r.Context(), id)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	full := filepath.Join(s.d.Dir(), filepath.FromSlash(a.Path))
+	if a.MIME != "" {
+		w.Header().Set("Content-Type", a.MIME)
+	}
+	http.ServeFile(w, r, full)
 }
 
 // ---- task detail -----------------------------------------------------------
 
 type detailDTO struct {
-	Task      taskDTO        `json:"task"`
-	Goals     []*db.Node     `json:"goals"`
-	OpenWork  []*db.Node     `json:"open_work"`
-	Running   []*db.Node     `json:"running_work"`
-	Done      []*db.Node     `json:"done_work"`
-	Blocked   []*db.Node     `json:"blocked_work"`
-	Exhaust   []*db.Node     `json:"exhausted_work"`
-	Facts     []*db.Node     `json:"facts"`
-	Artifacts []*db.Node     `json:"artifacts"`
-	Evidence  []*db.Evidence `json:"evidence"`
+	Task        taskDTO         `json:"task"`
+	Goals       []*db.Node      `json:"goals"`
+	OpenWork    []*db.Node      `json:"open_work"`
+	Running     []*db.Node      `json:"running_work"`
+	Done        []*db.Node      `json:"done_work"`
+	Blocked     []*db.Node      `json:"blocked_work"`
+	Exhaust     []*db.Node      `json:"exhausted_work"`
+	Facts       []*db.Node      `json:"facts"`
+	Artifacts   []*db.Node      `json:"artifacts"`
+	Evidence    []*db.Evidence  `json:"evidence"`
+	Attachments []db.Attachment `json:"attachments"`
 }
 
 func (s *Server) handleTaskDetail(w http.ResponseWriter, r *http.Request) {
@@ -199,6 +389,7 @@ func (s *Server) handleTaskDetail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	d.Evidence, _ = s.d.ListEvidence(ctx, id, 0, 100)
+	d.Attachments, _ = s.d.ListAttachments(ctx, id)
 	// Never marshal null slices: the UI iterates these directly.
 	d.Goals = nzList(d.Goals)
 	d.OpenWork = nzList(d.OpenWork)
@@ -209,6 +400,7 @@ func (s *Server) handleTaskDetail(w http.ResponseWriter, r *http.Request) {
 	d.Facts = nzList(d.Facts)
 	d.Artifacts = nzList(d.Artifacts)
 	d.Evidence = nzList(d.Evidence)
+	d.Attachments = nzList(d.Attachments)
 	writeJSON(w, 200, d)
 }
 

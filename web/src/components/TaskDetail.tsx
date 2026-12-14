@@ -101,6 +101,25 @@ export function TaskDetail({
             </div>
           ))}
         </Section>
+
+        <Section title={`Attachments (${detail.attachments.length})`}>
+          {detail.attachments.map((a) => (
+            <div key={a.id} className="node-row">
+              <div className="node-head">
+                <span className="badge badge-muted">{a.kind}</span>
+                <span className="node-title">{a.name}</span>
+                <span className="node-id">{Math.max(1, Math.round(a.size / 1024))} KB</span>
+              </div>
+              {a.kind === "image" && (
+                <img
+                  className="attach-thumb"
+                  src={`/api/attachments/${a.id}`}
+                  alt={a.name}
+                />
+              )}
+            </div>
+          ))}
+        </Section>
       </div>
     </div>
   );

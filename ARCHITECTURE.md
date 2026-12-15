@@ -57,6 +57,7 @@ flowchart LR
 | `internal/roles` | LLM agent roles: prompts, tool sets, prompts guards, workspace confinement, capture |
 | `internal/server` | HTTP: REST, SSE audit stream, static hosting of the built UI |
 | `internal/mockllm` | scripted `llm.Provider` for deterministic end-to-end tests |
+| `internal/playbook` | embedded engineering playbook: 16 volumes of standards + artefact template pack, `go:embed`-vendored snapshot (search / section / template retrieval) |
 | `web/` | Vite + React frontend (task list, graph, evidence, live feed) |
 | `docs/DESIGN.md` | the ARTEX→AIRtex learning map and divergences |
 
@@ -146,13 +147,30 @@ untrusted data (Norma's `UntrustedOutputBoundary`).
 
 - **Planner tools**: `graph_overview`, `list_work`, `list_facts`,
   `node_detail`, `add_work`, `add_goal`, `prove_goal`, `goal_met`,
-  `report_planning_wait` (park work with `not_before`).
+  `report_planning_wait` (park work with `not_before`), plus `playbook`
+  (standards library).
 - **Worker tools**: SDK file tools (`Read`, `Write`, `Edit`, `MultiEdit`,
   `LS`, `Glob`, `Grep`) **minus** the SDK `Bash`, replaced by a
   workspace-pinned `Bash` (`cmd.Dir` fixed to the task workspace,
   destructive-command refusal, bounded output), plus `get_work_context`,
   `record_fact`, `record_evidence`, `list_facts`, `search_traces`,
-  `node_detail`, `list_work`.
+  `node_detail`, `list_work`, `playbook` (standards library), and
+  `deliver_solution`.
+
+**Engineering playbook.** `internal/playbook` vendors a snapshot of the
+engineering playbook library (16 volumes of standards + the mandated
+artefact template pack: ADRs, design documents, risk assessments,
+runbooks...) and serves it through the `playbook` tool to both roles:
+catalog → list → search → read/section retrieval, plus the template pack.
+Workers deliver solution documents under `docs/solutions/` (created at
+worker start, `roles.EnsureSolutionsDir`): write the document from its
+template, record it with `deliver_solution` (verified inside the
+workspace, stored as an artifact node with a `yields` edge from the work
+item, outline + head echoed as recorded tool output), then bind proof
+with `record_evidence` — so a delivered document is server-reverifiable
+like any other claim. Regeneration: re-copy the source tree into
+`internal/playbook/content/` and refresh `manifest.json` (groups +
+titles); load-time drift checks reject manifest/FS mismatches.
 
 Guard catalog (`internal/roles/guards.go`, `workspace.go`):
 

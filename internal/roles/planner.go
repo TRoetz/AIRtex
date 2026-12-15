@@ -405,6 +405,7 @@ func (p *Planner) tools(round *PlannerRound) []tool.CoreTool {
 				}), nil
 			},
 		}),
+		playbookTool(),
 	}
 }
 

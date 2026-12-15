@@ -46,6 +46,9 @@ func (w *Worker) Execute(ctx context.Context) (*WorkerResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := EnsureSolutionsDir(w.Workspace); err != nil {
+		return nil, err
+	}
 	tools := append(defaultDevTools(), workspaceBashTool(w.Workspace))
 	tools = append(tools, w.tools()...)
 
@@ -344,6 +347,8 @@ func (w *Worker) tools() []tool.CoreTool {
 				return jsonText(works), nil
 			},
 		}),
+		playbookTool(),
+		w.deliverSolutionTool(),
 	}
 }
 

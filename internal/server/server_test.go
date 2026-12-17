@@ -344,3 +344,57 @@ func TestServerCreateTaskWithAttachments(t *testing.T) {
 	}
 	_ = d
 }
+
+// TestSettingsEndpoints covers the settings area: defaults, patch
+// semantics, write-only API key, format validation, and env fallback on
+// clear.
+func TestSettingsEndpoints(t *testing.T) {
+	srv, _ := newTestServer(t)
+	client := srv.Client()
+
+	get := func() (int, string) {
+		res, err := client.Get(srv.URL + "/api/settings")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(b)
+	}
+	put := func(body string) (int, string) {
+		req, _ := http.NewRequest("PUT", srv.URL+"/api/settings", strings.NewReader(body))
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(b)
+	}
+
+	code, body := get()
+	if code != 200 || !strings.Contains(body, `"playbook":false`) || !strings.Contains(body, `"api_key_set":false`) {
+		t.Fatalf("defaults: %d %s", code, body)
+	}
+
+	code, body = put(`{"playbook":true,"llm":{"format":"openai","model":"m1","base_url":"http://x/v1","api_key":"sk-secret"}}`)
+	if code != 200 || !strings.Contains(body, `"playbook":true`) || !strings.Contains(body, `"api_key_set":true`) {
+		t.Fatalf("patch: %d %s", code, body)
+	}
+	if strings.Contains(body, "sk-secret") {
+		t.Fatal("API key echoed back")
+	}
+
+	code, body = get()
+	if code != 200 || !strings.Contains(body, `"model":"m1"`) {
+		t.Fatalf("persist: %d %s", code, body)
+	}
+
+	if code, body = put(`{"llm":{"format":"nope"}}`); code != 400 {
+		t.Fatalf("bad format accepted: %d %s", code, body)
+	}
+
+	if code, body = put(`{"llm":{"model":""}}`); code != 200 || strings.Contains(body, `"model":"m1"`) {
+		t.Fatalf("clear: %d %s", code, body)
+	}
+}

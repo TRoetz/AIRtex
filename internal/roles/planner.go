@@ -44,6 +44,8 @@ type Planner struct {
 	MaxTurns    int
 	Workspace   string
 	Attachments []AttachmentCtx // task attachments (images + extracted text)
+	// Playbook is the opt-in engineering-playbook setting (settings area).
+	Playbook bool
 }
 
 // Plan runs one round. The round-acceptance contract (the round must dispatch,
@@ -52,7 +54,11 @@ type Planner struct {
 func (p *Planner) Plan(ctx context.Context, sit Situation) (*PlannerRound, error) {
 	round := &PlannerRound{}
 
-	sys := []string{plannerSystemPrompt, renderSituation(sit)}
+	sys := []string{plannerSystemPrompt}
+	if p.Playbook {
+		sys = append(sys, plannerPlaybookBlock)
+	}
+	sys = append(sys, renderSituation(sit))
 	if len(p.Attachments) > 0 {
 		sys = append(sys, RenderAttachmentContext(p.Attachments), attachmentNote)
 	}
@@ -129,7 +135,7 @@ func renderSituation(sit Situation) string {
 func (p *Planner) tools(round *PlannerRound) []tool.CoreTool {
 	d := p.DB
 	taskID := p.TaskID
-	return []tool.CoreTool{
+	tools := []tool.CoreTool{
 		tool.Build(tool.Spec{
 			Name:        "add_work",
 			Description: "Dispatch one work item to a worker. Must cite an open goal (goal_id).",
@@ -405,8 +411,11 @@ func (p *Planner) tools(round *PlannerRound) []tool.CoreTool {
 				}), nil
 			},
 		}),
-		playbookTool(),
 	}
+	if p.Playbook {
+		tools = append(tools, playbookTool())
+	}
+	return tools
 }
 
 func alwaysTrue(json.RawMessage) bool  { return true }

@@ -38,6 +38,9 @@ type Worker struct {
 	MaxTurns    int             // 0 = unlimited; clamped by the engine's budget
 	MaxDuration time.Duration   // 0 = unlimited
 	Attachments []AttachmentCtx // task attachments (images + extracted text)
+	// Playbook is the opt-in engineering-playbook setting (settings area):
+	// when off, agents get no playbook/deliver_solution tools or guidance.
+	Playbook bool
 }
 
 // Execute runs the work item to a terminal reason.
@@ -46,13 +49,19 @@ func (w *Worker) Execute(ctx context.Context) (*WorkerResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := EnsureSolutionsDir(w.Workspace); err != nil {
-		return nil, err
+	if w.Playbook {
+		if err := EnsureSolutionsDir(w.Workspace); err != nil {
+			return nil, err
+		}
 	}
 	tools := append(defaultDevTools(), workspaceBashTool(w.Workspace))
 	tools = append(tools, w.tools()...)
 
-	sys := []string{workerSystemPrompt, renderWorkMandate(w.Work, w.Workspace)}
+	sys := []string{workerSystemPrompt}
+	if w.Playbook {
+		sys = append(sys, workerPlaybookBlock)
+	}
+	sys = append(sys, renderWorkMandate(w.Work, w.Workspace))
 	if len(w.Attachments) > 0 {
 		sys = append(sys, RenderAttachmentContext(w.Attachments), attachmentNote)
 	}
@@ -139,7 +148,7 @@ func defaultDevToolsExcept(names ...string) []tool.CoreTool {
 func (w *Worker) tools() []tool.CoreTool {
 	d := w.DB
 	taskID, workID := w.TaskID, w.Work.ID
-	return []tool.CoreTool{
+	tools := []tool.CoreTool{
 		tool.Build(tool.Spec{
 			Name:        "get_work_context",
 			Description: "Your work item plus its goal, lineage, and related facts.",
@@ -347,9 +356,11 @@ func (w *Worker) tools() []tool.CoreTool {
 				return jsonText(works), nil
 			},
 		}),
-		playbookTool(),
-		w.deliverSolutionTool(),
 	}
+	if w.Playbook {
+		tools = append(tools, playbookTool(), w.deliverSolutionTool())
+	}
+	return tools
 }
 
 func provenanceNote(prov string) string {

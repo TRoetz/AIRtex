@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
+
 	"github.com/BaaRai/airtex/internal/db"
 	"github.com/BaaRai/airtex/internal/mockllm"
 )
@@ -97,7 +99,8 @@ func TestEndToEndLoop(t *testing.T) {
 	routed.Route("PLANNER of an autonomous", planner)
 	routed.Route("WORKER of an autonomous", worker)
 
-	eng := New(d, routed, Options{Workers: 2, Debounce: 50 * time.Millisecond, Heartbeat: 30 * time.Second})
+	resolve := func(context.Context) (llm.Provider, error) { return routed, nil }
+	eng := New(d, resolve, Options{Workers: 2, Debounce: 50 * time.Millisecond, Heartbeat: 30 * time.Second})
 
 	task, err := eng.CreateTask(ctx, "e2e", "verify the e2e fixture", ws)
 	if err != nil {

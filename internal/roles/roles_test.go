@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/norma/tool"
+
 	"github.com/BaaRai/airtex/internal/db"
 )
 
@@ -108,5 +110,36 @@ func TestComputeProvenance(t *testing.T) {
 	prov, _ = computeProvenance(ctx, d, task.ID, w.ID, nil)
 	if prov != "unverified" {
 		t.Fatalf("no evidence must yield unverified, got %q", prov)
+	}
+}
+
+// TestPlaybookGating pins the settings opt-in: the playbook and
+// deliver_solution tools appear only when the playbook setting is on.
+func TestPlaybookGating(t *testing.T) {
+	hasNamed := func(tools []tool.CoreTool, name string) bool {
+		for _, tl := range tools {
+			if tl.Name() == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	w := &Worker{TaskID: 1, Work: &db.Node{ID: 1, Title: "x"}}
+	if hasNamed(w.tools(), "playbook") || hasNamed(w.tools(), "deliver_solution") {
+		t.Fatal("playbook tools exposed with playbook off")
+	}
+	w.Playbook = true
+	if !hasNamed(w.tools(), "playbook") || !hasNamed(w.tools(), "deliver_solution") {
+		t.Fatal("playbook tools missing with playbook on")
+	}
+
+	p := &Planner{TaskID: 1}
+	if hasNamed(p.tools(&PlannerRound{}), "playbook") {
+		t.Fatal("planner playbook tool exposed with playbook off")
+	}
+	p.Playbook = true
+	if !hasNamed(p.tools(&PlannerRound{}), "playbook") {
+		t.Fatal("planner playbook tool missing with playbook on")
 	}
 }

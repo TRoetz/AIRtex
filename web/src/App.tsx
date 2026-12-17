@@ -4,6 +4,7 @@ import { TaskList } from "./components/TaskList";
 import { NewTaskForm } from "./components/NewTaskForm";
 import { TaskDetail as TaskDetailView } from "./components/TaskDetail";
 import { ActivityFeed } from "./components/ActivityFeed";
+import { SettingsPanel } from "./components/SettingsPanel";
 
 export default function App() {
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -100,6 +101,7 @@ export default function App() {
           selected={selected}
           onSelect={setSelected}
         />
+        <SettingsPanel />
       </aside>
       <main className="main">
         {error && <div className="error-bar">API error: {error}</div>}

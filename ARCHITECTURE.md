@@ -148,14 +148,14 @@ untrusted data (Norma's `UntrustedOutputBoundary`).
 - **Planner tools**: `graph_overview`, `list_work`, `list_facts`,
   `node_detail`, `add_work`, `add_goal`, `prove_goal`, `goal_met`,
   `report_planning_wait` (park work with `not_before`), plus `playbook`
-  (standards library).
+  (standards library) when the playbook setting is on.
 - **Worker tools**: SDK file tools (`Read`, `Write`, `Edit`, `MultiEdit`,
   `LS`, `Glob`, `Grep`) **minus** the SDK `Bash`, replaced by a
   workspace-pinned `Bash` (`cmd.Dir` fixed to the task workspace,
   destructive-command refusal, bounded output), plus `get_work_context`,
   `record_fact`, `record_evidence`, `list_facts`, `search_traces`,
-  `node_detail`, `list_work`, `playbook` (standards library), and
-  `deliver_solution`.
+  `node_detail`, `list_work`, and — with the playbook setting on — `playbook`
+  (standards library) and `deliver_solution`.
 
 **Engineering playbook.** `internal/playbook` vendors a snapshot of the
 engineering playbook library (16 volumes of standards + the mandated
@@ -171,6 +171,17 @@ with `record_evidence` — so a delivered document is server-reverifiable
 like any other claim. Regeneration: re-copy the source tree into
 `internal/playbook/content/` and refresh `manifest.json` (groups +
 titles); load-time drift checks reject manifest/FS mismatches.
+
+**Settings.** Server-wide configuration lives in the `settings` table and is
+edited from the web UI's settings area (`GET`/`PUT /api/settings`): the LLM
+the agents use (format, model, base URL, and a write-only API key that is
+never returned) and the playbook opt-in (default off). The engine resolves
+the provider per session (`loop.ResolveProvider`: stored settings win,
+`AIRTEX_FORMAT`/`AIRTEX_MODEL`/`AIRTEX_BASE_URL` fill unset fields), so saved
+changes apply to newly started sessions without a restart; with nothing
+configured the loops idle instead of claiming work. The playbook opt-in
+gates the `playbook`/`deliver_solution` tools and their prompt guidance in
+both roles — off means the agents never see the standards library.
 
 Guard catalog (`internal/roles/guards.go`, `workspace.go`):
 

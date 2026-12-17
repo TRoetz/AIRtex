@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -58,11 +59,13 @@ func (o *Options) applyDefaults() {
 	}
 }
 
-// Engine runs all tasks against one store and one provider.
+// Engine runs all tasks against one store and one provider resolver.
 type Engine struct {
-	d        *db.DB
-	provider llm.Provider
-	opts     Options
+	d *db.DB
+	// resolveProvider builds the session LLM from stored settings (env
+	// fallback); nil means store-only usage (no LLM at all).
+	resolveProvider func(context.Context) (llm.Provider, error)
+	opts            Options
 
 	tasks      sync.Map // int64 -> *Task
 	runCancels sync.Map // int64 -> context.CancelFunc (per-task loop group)
@@ -73,11 +76,31 @@ type Engine struct {
 	OnActivity func(db.Activity)
 }
 
-// New builds an engine. provider may be nil only for store-only usage
-// (status listing); running tasks require one.
-func New(d *db.DB, provider llm.Provider, opts Options) *Engine {
+// New builds an engine. resolve may be nil for store-only usage (status
+// listing); running tasks require one. The resolver is consulted per session,
+// so settings changes apply to newly started sessions.
+func New(d *db.DB, resolve func(context.Context) (llm.Provider, error), opts Options) *Engine {
 	opts.applyDefaults()
-	return &Engine{d: d, provider: provider, opts: opts}
+	return &Engine{d: d, resolveProvider: resolve, opts: opts}
+}
+
+// providerFor resolves the LLM for one session: (nil, nil) when no provider
+// is configured — the loops idle in that case (ARTEX §3.4).
+func (e *Engine) providerFor(ctx context.Context) (llm.Provider, error) {
+	if e.resolveProvider == nil {
+		return nil, nil
+	}
+	return e.resolveProvider(ctx)
+}
+
+// playbookOn reads the opt-in playbook setting for a new session.
+func (e *Engine) playbookOn(ctx context.Context) bool {
+	on, err := e.d.PlaybookEnabled(ctx)
+	if err != nil {
+		log.Printf("[airtex] settings: playbook read failed: %v", err)
+		return false
+	}
+	return on
 }
 
 // CreateTask inserts the task + its first goal and starts the engine for it.
@@ -204,7 +227,16 @@ func (e *Engine) CreateTaskDecomposed(ctx context.Context, description, goal, re
 	if err != nil {
 		return nil, err
 	}
-	specs, err := DecomposeGoals(ctx, e.provider, "", goal)
+	provider, err := e.providerFor(ctx)
+	if err != nil {
+		e.d.SetTaskStatusGuarded(ctx, row.ID, "failed")
+		return nil, err
+	}
+	if provider == nil {
+		e.d.SetTaskStatusGuarded(ctx, row.ID, "failed")
+		return nil, fmt.Errorf("no LLM provider configured (settings or environment)")
+	}
+	specs, err := DecomposeGoals(ctx, provider, "", goal)
 	if err != nil {
 		e.d.SetTaskStatusGuarded(ctx, row.ID, "failed")
 		return nil, err

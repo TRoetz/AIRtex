@@ -103,6 +103,16 @@ const DETAIL_LIST_KEYS = [
   "exhausted_work", "facts", "artifacts", "evidence", "attachments",
 ] as const satisfies readonly (keyof TaskDetail)[];
 
+export interface Settings {
+  playbook: boolean;
+  llm: { format: string; model: string; base_url: string; api_key_set: boolean };
+}
+
+export interface SettingsPatch {
+  playbook?: boolean;
+  llm?: { format?: string; model?: string; base_url?: string; api_key?: string };
+}
+
 export const api = {
   tasks: async () => (await getJSON<Task[]>("/api/tasks")) ?? [],
   task: async (id: number) =>
@@ -131,6 +141,19 @@ export const api = {
     }),
   pause: (id: number) => post(`/api/tasks/${id}/pause`),
   resume: (id: number) => post(`/api/tasks/${id}/resume`),
+  settings: async () => (await getJSON<Settings>("/api/settings")) as Settings,
+  saveSettings: (body: SettingsPatch) =>
+    fetch("/api/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }).then(async (res) => {
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(err.error ?? res.statusText);
+      }
+      return res.json() as Promise<Settings>;
+    }),
 };
 
 async function post(url: string) {

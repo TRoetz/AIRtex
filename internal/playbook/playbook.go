@@ -45,7 +45,7 @@ type File struct {
 	Path     string   `json:"path"` // library-relative, e.g. "Templates/ADR-Template.md"
 	Title    string   `json:"title"`
 	Group    string   `json:"group"`
-	Size     int      `json:"size"` // bytes
+	Size     int      `json:"size"`     // bytes
 	Sections []string `json:"sections"` // heading texts, e.g. "1.0 Introduction"
 }
 

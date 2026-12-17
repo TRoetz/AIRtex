@@ -124,3 +124,11 @@ CREATE TABLE IF NOT EXISTS attachments (
     created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')*1000)
 );
 CREATE INDEX IF NOT EXISTS idx_attachments_task ON attachments(task_id);
+
+-- Server-wide settings, configured from the web UI's settings area: the LLM
+-- the agents use (format/model/base URL/API key) and whether the engineering
+-- playbook is available to them (opt-in, default off).
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);

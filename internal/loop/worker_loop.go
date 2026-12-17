@@ -9,6 +9,7 @@ import (
 
 	"github.com/Autumn-27/norma/harness"
 
+	"github.com/Autumn-27/norma/llm"
 	"github.com/BaaRai/airtex/internal/db"
 	"github.com/BaaRai/airtex/internal/roles"
 )
@@ -24,7 +25,8 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 		}
 		// No LLM configured: idle without claiming (ARTEX §3.4 — a claimed
 		// run with no provider would settle vacuously).
-		if e.provider == nil {
+		provider, perr := e.providerFor(ctx)
+		if perr != nil || provider == nil {
 			if sleepCtx(ctx, 1500*time.Millisecond) {
 				return
 			}
@@ -48,7 +50,7 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 			}
 			continue // task budget below one more run: the planner settles
 		}
-		claimed := e.runWorkerStep(ctx, t, name, row)
+		claimed := e.runWorkerStep(ctx, t, name, row, provider)
 		if !claimed && sleepCtx(ctx, 800*time.Millisecond) {
 			return
 		}
@@ -67,7 +69,7 @@ func (e *Engine) budgetBlocksClaim(ctx context.Context, row *db.Task) bool {
 
 // runWorkerStep claims one frontier item and runs it. Returns true if work
 // was claimed (the loop then retries immediately).
-func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, row *db.Task) bool {
+func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, row *db.Task, provider llm.Provider) bool {
 	frontier, err := e.d.Frontier(ctx, t.id, 10)
 	if err != nil {
 		return false
@@ -82,7 +84,7 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, row *d
 			continue // another worker won the CAS
 		}
 		log.Printf("[airtex] %s claimed work #%d (%s)", name, w.ID, w.Title)
-		e.runWork(ctx, t, name, row, w, token)
+		e.runWork(ctx, t, name, row, w, token, provider)
 		return true
 	}
 	return false
@@ -91,7 +93,7 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, row *d
 // runWork executes one claimed work item and settles it (ARTEX §5.4-5.6):
 // per-run cancellable context, claim heartbeat, terminal routing, fenced
 // settlement, and always a planner wake.
-func (e *Engine) runWork(ctx context.Context, t *Task, name string, row *db.Task, w *db.Node, token string) {
+func (e *Engine) runWork(ctx context.Context, t *Task, name string, row *db.Task, w *db.Node, token string, provider llm.Provider) {
 	workCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
@@ -110,7 +112,8 @@ func (e *Engine) runWork(ctx context.Context, t *Task, name string, row *db.Task
 		TaskID:      t.id,
 		Work:        w,
 		Token:       token,
-		Provider:    e.provider,
+		Provider:    provider,
+		Playbook:    e.playbookOn(ctx),
 		Workspace:   row.Repo,
 		MaxTurns:    maxTurns,
 		MaxDuration: e.opts.WorkMaxDuration,

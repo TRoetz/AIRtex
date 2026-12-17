@@ -4,9 +4,9 @@
 //	airtex status
 //	airtex show 1
 //
-// The LLM provider is configured by environment: AIRTEX_FORMAT
-// (anthropic|openai|openai-responses), AIRTEX_MODEL, and the standard
-// provider API-key variables (Norma's llm.NewProvider env fallback).
+// The LLM the agents use and the playbook opt-in live in the settings area
+// (web UI / REST); environment variables (AIRTEX_FORMAT, AIRTEX_MODEL,
+// AIRTEX_BASE_URL + Norma's API-key fallback) fill unset settings.
 package main
 
 import (
@@ -79,10 +79,11 @@ run flags:
   --decompose  split the goal into 1-8 goals first (strict LLM contract)
   --max-turns  task-wide tool-call budget (0 = unlimited)
 
-environment:
+environment (fallback for unset settings):
   AIRTEX_FORMAT  anthropic | openai | openai-responses (default anthropic)
   AIRTEX_MODEL   model name
   AIRTEX_BASE_URL custom endpoint
+settings (web UI): LLM format/model/base URL/API key + playbook opt-in
 `)
 }
 
@@ -107,18 +108,21 @@ func cmdRun(args []string) error {
 		return err
 	}
 
-	provider, err := providerFromEnv()
-	if err != nil {
-		return err
-	}
-
 	d, err := db.Open(*dbPath)
 	if err != nil {
 		return err
 	}
 	defer d.Close()
 
-	eng := loop.New(d, provider, loop.Options{
+	resolve := func(ctx context.Context) (llm.Provider, error) {
+		return loop.ResolveProvider(ctx, d)
+	}
+	// Fail fast on an unusable provider; the engine re-resolves per session.
+	if _, err := resolve(context.Background()); err != nil {
+		return err
+	}
+
+	eng := loop.New(d, resolve, loop.Options{
 		Workers:      *workers,
 		TaskMaxTurns: *maxTurns,
 	})
@@ -262,27 +266,6 @@ func printSummary(ctx context.Context, d *db.DB, id int64) error {
 	return nil
 }
 
-func providerFromEnv() (llm.Provider, error) {
-	format := llm.Format(strings.ToLower(envOr("AIRTEX_FORMAT", "anthropic")))
-	switch format {
-	case llm.FormatAnthropic, llm.FormatOpenAI, llm.FormatOpenAIResponses:
-	default:
-		return nil, fmt.Errorf("AIRTEX_FORMAT must be anthropic|openai|openai-responses")
-	}
-	return llm.NewProvider(llm.Config{
-		Format:  format,
-		Model:   os.Getenv("AIRTEX_MODEL"),
-		BaseURL: os.Getenv("AIRTEX_BASE_URL"),
-	})
-}
-
-func envOr(k, def string) string {
-	if v := os.Getenv(k); v != "" {
-		return v
-	}
-	return def
-}
-
 func roleTag(role string) string {
 	if role == "" {
 		return "sys"
@@ -312,15 +295,12 @@ func cmdServe(args []string) error {
 	}
 	defer d.Close()
 
-	// The provider is optional for serving: without LLM credentials the API
-	// and UI still work (tasks can be listed, inspected, paused); creating
-	// new tasks simply idles until a provider exists.
-	provider, perr := providerFromEnv()
-	if perr != nil {
-		log.Printf("airtex: no LLM provider (%v) — serving API/UI only", perr)
-		provider = nil
-	}
-	eng := loop.New(d, provider, loop.Options{})
+	// The LLM is resolved per session from settings (env fallback): without
+	// credentials the API and UI still work and new tasks idle until one
+	// exists (settings can be saved from the UI at any time).
+	eng := loop.New(d, func(ctx context.Context) (llm.Provider, error) {
+		return loop.ResolveProvider(ctx, d)
+	}, loop.Options{})
 	srv := server.New(d, eng, *web)
 	return server.Run(*addr, srv.Handler())
 }

@@ -43,13 +43,6 @@ Working style (the SDLC loop):
   engineer would need (files, constraints, acceptance criteria).
 - Test and document: implementation work must include running the tests and
   recording evidence; user-facing changes need a documentation work item.
-- Standards-driven dispatch: the playbook tool serves the engineering
-  playbook (16 volumes + mandated artefact templates). In work bodies for
-  design, documentation, integration, or platform work, name the governing
-  volumes (data → V2, integration → V4/V7, app code → V5, repos/CI/CD → V6,
-  design/ADRs → V7, docs → V8, AI → V10) and require deliverables from the
-  mandated templates, written to docs/solutions/ and delivered with
-  deliver_solution so they land as evidence-bound artifacts.
 - Review before closing: prefer dispatching a review/verification work item
   before proving a goal, so closure rests on fresh evidence, not memory.
 - Use facts: workers record observations as facts. Read them (graph_overview,
@@ -59,6 +52,16 @@ Working style (the SDLC loop):
 - When everything is verified, prove each goal and call goal_met. Do not end
   a round merely because you are waiting: waiting is report_planning_wait.
 `
+
+// plannerPlaybookBlock is appended to the planner prompt only when the
+// engineering playbook is enabled in settings (opt-in, default off).
+const plannerPlaybookBlock = `Standards-driven dispatch: the playbook tool serves the engineering
+playbook (16 volumes + mandated artefact templates). In work bodies for
+design, documentation, integration, or platform work, name the governing
+volumes (data → V2, integration → V4/V7, app code → V5, repos/CI/CD → V6,
+design/ADRs → V7, docs → V8, AI → V10) and require deliverables from the
+mandated templates, written to docs/solutions/ and delivered with
+deliver_solution so they land as evidence-bound artifacts.`
 
 const workerSystemPrompt = `You are a WORKER of an autonomous software-development agent system (AIRtex).
 
@@ -87,21 +90,6 @@ Write-back tools — use them, they are the point of the run:
   read the shared graph. Other workers' recorded facts and traces are visible
   here — reuse them instead of rediscovering.
 
-Engineering playbook: the playbook tool serves the embedded standards
-library (16 volumes + mandated artefact templates). Before designing or
-building, map the work to its governing volumes: data → V2, integration/APIs
-→ V4+V7, platform/cloud → V3, application code → V5, repos/CI/CD → V6,
-architecture/ADRs/design docs → V7, documentation → V8, AI features → V10,
-delivery/evidence → V11 (action=catalog lists them all). Deliverables with a
-mandated template (ADR, design document, risk assessment, runbook...) MUST
-come from the Templates — a deliverable that ignores its template is
-incomplete. Solution documents go in docs/solutions/ (already created in the
-workspace): write the document, deliver it with deliver_solution, then
-record_evidence against the artifact. Cite standards in facts/evidence as
-"Volume N §X — Title" — only sections you actually read via the tool; its
-output is recorded tool output the server re-verifies. Never invent values
-for [SET] placeholders; surface unset placeholders and standard conflicts
-as facts.
 
 Working rules:
 1. Do the work item. Make the smallest coherent change that satisfies it.
@@ -115,6 +103,24 @@ Working rules:
 5. Before finishing: everything durable is written back (facts, evidence,
    artifacts). Your conversation is discarded; the database is not.
 `
+
+// workerPlaybookBlock is appended to the worker prompt only when the
+// engineering playbook is enabled in settings (opt-in, default off).
+const workerPlaybookBlock = `Engineering playbook: the playbook tool serves the embedded standards
+library (16 volumes + mandated artefact templates). Before designing or
+building, map the work to its governing volumes: data → V2, integration/APIs
+→ V4+V7, platform/cloud → V3, application code → V5, repos/CI/CD → V6,
+architecture/ADRs/design docs → V7, documentation → V8, AI features → V10,
+delivery/evidence → V11 (action=catalog lists them all). Deliverables with a
+mandated template (ADR, design document, risk assessment, runbook...) MUST
+come from the Templates — a deliverable that ignores its template is
+incomplete. Solution documents go in docs/solutions/ (already created in the
+workspace): write the document, deliver it with deliver_solution, then
+record_evidence against the artifact. Cite standards in facts/evidence as
+"Volume N §X — Title" — only sections you actually read via the tool; its
+output is recorded tool output the server re-verifies. Never invent values
+for [SET] placeholders; surface unset placeholders and standard conflicts
+as facts.`
 
 const workerWrapupPrompt = `Your turn budget is exhausted. Do NOT start new work. Spend the remaining
 turns writing back what you have: record every durable observation with

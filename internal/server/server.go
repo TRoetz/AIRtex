@@ -51,6 +51,8 @@ func New(d *db.DB, eng *loop.Engine, web string) *Server {
 	mux.HandleFunc("POST /api/tasks/{id}/pause", s.wrapPause(true))
 	mux.HandleFunc("POST /api/tasks/{id}/resume", s.wrapPause(false))
 	mux.HandleFunc("GET /api/attachments/{id}", s.handleAttachmentBytes)
+	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
+	mux.HandleFunc("PUT /api/settings", s.handlePutSettings)
 	if web != "" {
 		mux.HandleFunc("/", s.handleStatic)
 	}
@@ -515,6 +517,102 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.ServeFile(w, r, full)
+}
+
+// ---- settings ----------------------------------------------------------------
+
+// settingsDTO is the settings view: the playbook opt-in plus the LLM the
+// agents use. The API key is never returned — only whether one is stored.
+type settingsDTO struct {
+	Playbook bool           `json:"playbook"`
+	LLM      llmSettingsDTO `json:"llm"`
+}
+
+type llmSettingsDTO struct {
+	Format    string `json:"format"`
+	Model     string `json:"model"`
+	BaseURL   string `json:"base_url"`
+	APIKeySet bool   `json:"api_key_set"`
+}
+
+func (s *Server) writeSettings(w http.ResponseWriter, ctx context.Context) {
+	playbook, _ := s.d.PlaybookEnabled(ctx)
+	format, _ := s.d.GetSetting(ctx, db.SettingLLMFormat)
+	model, _ := s.d.GetSetting(ctx, db.SettingLLMModel)
+	baseURL, _ := s.d.GetSetting(ctx, db.SettingLLMBaseURL)
+	apiKey, _ := s.d.GetSetting(ctx, db.SettingLLMAPIKey)
+	writeJSON(w, 200, settingsDTO{
+		Playbook: playbook,
+		LLM:      llmSettingsDTO{Format: format, Model: model, BaseURL: baseURL, APIKeySet: apiKey != ""},
+	})
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	s.writeSettings(w, r.Context())
+}
+
+// settingsPutRequest patches settings: absent fields keep their value; ""
+// clears (LLM fields then fall back to the environment).
+type settingsPutRequest struct {
+	Playbook *bool `json:"playbook"`
+	LLM      *struct {
+		Format  *string `json:"format"`
+		Model   *string `json:"model"`
+		BaseURL *string `json:"base_url"`
+		APIKey  *string `json:"api_key"`
+	} `json:"llm"`
+}
+
+func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
+	var req settingsPutRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		fail(w, err)
+		return
+	}
+	ctx := r.Context()
+	if req.Playbook != nil {
+		v := "off"
+		if *req.Playbook {
+			v = "on"
+		}
+		if err := s.d.SetSetting(ctx, db.SettingPlaybook, v); err != nil {
+			fail(w, err)
+			return
+		}
+	}
+	if l := req.LLM; l != nil {
+		set := func(key string, v *string) error {
+			if v == nil {
+				return nil
+			}
+			return s.d.SetSetting(ctx, key, *v)
+		}
+		if l.Format != nil && *l.Format != "" {
+			switch strings.ToLower(*l.Format) {
+			case "anthropic", "openai", "openai-responses":
+			default:
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "format must be anthropic|openai|openai-responses"})
+				return
+			}
+		}
+		if err := set(db.SettingLLMFormat, l.Format); err != nil {
+			fail(w, err)
+			return
+		}
+		if err := set(db.SettingLLMModel, l.Model); err != nil {
+			fail(w, err)
+			return
+		}
+		if err := set(db.SettingLLMBaseURL, l.BaseURL); err != nil {
+			fail(w, err)
+			return
+		}
+		if err := set(db.SettingLLMAPIKey, l.APIKey); err != nil {
+			fail(w, err)
+			return
+		}
+	}
+	s.writeSettings(w, ctx)
 }
 
 // ---- helpers ----------------------------------------------------------------

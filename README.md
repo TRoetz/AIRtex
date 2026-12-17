@@ -33,6 +33,12 @@ The store is a single SQLite file (`airtex.db` by default). Interrupting a run
 loses nothing: claims held by a dead process return to the frontier on restart,
 and planner backoff state is durable.
 
+The LLM can also be configured without environment variables: run
+`./airtex serve --web web/dist` and open the settings area in the sidebar
+(LLM format/model/base URL/API key plus a playbook opt-in for the agents).
+Stored settings win over the environment; unset fields fall back to it, and
+changes apply to newly started sessions without a restart.
+
 ## What runs autonomously
 
 1. **Round 0 (optional)** — `--decompose` splits the goal into 1-8 verifiable

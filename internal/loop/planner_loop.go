@@ -145,7 +145,12 @@ drain:
 }
 
 func (e *Engine) planningRound(ctx context.Context, t *Task, src, budgetNote string, armRecovery func()) {
-	if e.provider == nil {
+	provider, err := e.providerFor(ctx)
+	if err != nil {
+		log.Printf("[airtex] task %d: no LLM provider (%v) — idle until configured", t.id, err)
+		return
+	}
+	if provider == nil {
 		return // idle until an LLM is configured (ARTEX §3.4)
 	}
 	triggers := t.drainTriggers()
@@ -161,7 +166,8 @@ func (e *Engine) planningRound(ctx context.Context, t *Task, src, budgetNote str
 	round, err := (&roles.Planner{
 		DB:          e.d,
 		TaskID:      t.id,
-		Provider:    e.provider,
+		Provider:    provider,
+		Playbook:    e.playbookOn(ctx),
 		MaxTurns:    e.opts.PlannerMaxTurns,
 		Workspace:   row.Repo,
 		Attachments: e.attachments(ctx, t.id),
